@@ -52,7 +52,7 @@ def _split_top_level(text: str, delimiter: str = "|") -> List[str]:
             current = []
         else:
             current.append(c)
-    if current or not parts:
+    if current or parts:
         parts.append("".join(current).strip())
     return [p for p in parts if p is not None]
 
@@ -446,7 +446,7 @@ PromptDict = io.Custom("PROMPT_DICT")
 
 
 def _parse_prompt_dict(json_text: str) -> Dict[str, Dict[str, str]]:
-    """JSON文字列を {キーワード: {番号: プロンプト}} に揃える。"""
+    """JSON文字列を {キーワード: {番号または名前: プロンプト}} に揃える。"""
     try:
         data = json.loads(json_text)
     except json.JSONDecodeError as e:
@@ -458,21 +458,40 @@ def _parse_prompt_dict(json_text: str) -> Dict[str, Dict[str, str]]:
     for key, value in data.items():
         entry = {"0": value} if isinstance(value, str) else value
         if not isinstance(entry, dict) or not all(isinstance(v, str) for v in entry.values()):
-            raise ValueError(f"「{key}」の値は文字列か {{番号: 文字列}} にしてください。")
+            raise ValueError(f"「{key}」の値は文字列か {{番号または名前: 文字列}} にしてください。")
         result[key] = entry
     return result
 
 
 def _lookup_keyword(data: Dict[str, Dict[str, str]], keyword: str) -> Optional[str]:
-    """「ORG」または「ORG:1」を引く。番号省略時は 0。見つからなければ None。"""
+    """
+    「ORG」または「ORG:1」「ORG:制服」を引く。
+    番号/名前を省略したときは "0"、なければ先頭の項目を使う。
+    見つからなければ None。
+    """
     names = {_normalize_name(k): v for k, v in data.items()}
     entry = names.get(_normalize_name(keyword))
     if entry is not None:
-        return entry.get("0", next(iter(entry.values()), None))
-    name, sep, number = keyword.rpartition(":")
+        if not entry:
+            return None
+        return entry.get("0", next(iter(entry.values())))
+
+    name, sep, subkey = keyword.rpartition(":")
     if not sep:
         return None
-    return names.get(_normalize_name(name), {}).get(number.strip())
+    sub_entry = names.get(_normalize_name(name))
+    if not sub_entry:
+        return None
+
+    target_sub = subkey.strip()
+    # 完全一致優先 → 正規化一致フォールバック
+    if target_sub in sub_entry:
+        return sub_entry[target_sub]
+    norm_sub = _normalize_name(target_sub)
+    for k, v in sub_entry.items():
+        if _normalize_name(k) == norm_sub:
+            return v
+    return None
 
 
 class PromptJsonDict(io.ComfyNode):
@@ -489,7 +508,17 @@ class PromptJsonDict(io.ComfyNode):
                 io.String.Input(
                     "json_text",
                     multiline=True,
-                    default='{\n  "ORG": {\n    "0": "AAA",\n    "1": "BBB"\n  },\n  "KET": {\n    "0": "CCC"\n  }\n}',
+                    default=(
+                        '{\n'
+                        '  "ORG": {\n'
+                        '    "制服": "AAA",\n'
+                        '    "水着": "BBB"\n'
+                        '  },\n'
+                        '  "KET": {\n'
+                        '    "0": "CCC"\n'
+                        '  }\n'
+                        '}'
+                    ),
                     dynamic_prompts=False,  # JSONの { } が置換されるのを防ぐ
                 ),
             ],
@@ -503,8 +532,8 @@ class PromptJsonDict(io.ComfyNode):
 
 class PromptSelectList(io.ComfyNode):
     """
-    テキスト内の {A|B|C} グループをセレクトメニュー化し、選んだ1件を出力する。
-    メニューの生成は web/select_list.js が行う。
+    テキスト内の {A|B|C} グループ、または Prompt JSON の辞書をセレクトメニュー化し、
+    選んだ1件を出力する。メニューの生成は web/select_list.js が行う。
     """
 
     @classmethod
@@ -513,14 +542,14 @@ class PromptSelectList(io.ComfyNode):
             node_id="PromptSelectList",
             display_name="Prompt Select List",
             category="prompt/randomizer",
-            description="{A|B|C} 形式のテキストをグループ分けされたセレクトにして1件を出力する。",
+            description="{A|B|C} 形式のテキスト、または Prompt JSON をセレクトメニュー化して1件を出力する。",
             inputs=[
                 io.String.Input(
                     "text",
                     multiline=True,
                     default="",
                     dynamic_prompts=False,  # キュー実行時に {A|B} が置換されるのを防ぐ
-                    tooltip="{A|B|C} のグループ。直前のコメント行(# //)が見出しになる",
+                    tooltip="{A|B|C} のグループ。直前のコメント行(# //)が見出しになる。空で Prompt JSON 接続時はJSONから一覧作成",
                 ),
                 io.String.Input(
                     "selected",
@@ -539,7 +568,7 @@ class PromptSelectList(io.ComfyNode):
                 PromptDict.Input(
                     "prompt_dict",
                     optional=True,
-                    tooltip="Prompt JSON ノード。text が空ならJSONから一覧を作る",
+                    tooltip="Prompt JSON ノード。text が空ならJSONから2段セレクト一覧を作る",
                 ),
             ],
             outputs=[io.String.Output("output", tooltip="選択した1件")],

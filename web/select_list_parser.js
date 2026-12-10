@@ -46,27 +46,37 @@ export function parseGroups(text) {
     return { groups, ignored, error: groups.length ? "" : "{A|B|C} 形式のグループがありません" };
 }
 
-// Prompt JSON → キーワードごとのグループ
+// Prompt JSON → 2段セレクト用 [{ key, variants: [{ subKey, label, value }] }]
+// 値のプロンプト本文はラベルに含めず、キーワードと番号/名前のみを表示する
 export function parseDict(jsonText) {
-    const fail = (error) => ({ groups: [], ignored: 0, error });
+    const fail = (error) => ({ entries: [], error });
     let data;
     try {
         data = JSON.parse(jsonText);
     } catch (e) {
         return fail(`JSONの書式エラー: ${e.message}`);
     }
-    if (!data || typeof data !== "object" || Array.isArray(data)) return fail("JSONの一番外側は { } にしてください");
-
-    const groups = [];
-    for (const [key, value] of Object.entries(data)) {
-        const entry = typeof value === "string" ? { 0: value } : value;
-        if (!entry || typeof entry !== "object" || !Object.values(entry).every((v) => typeof v === "string"))
-            return fail(`「${key}」の値は文字列か {番号: 文字列} にしてください`);
-        const items = Object.entries(entry).map(([number, prompt]) => ({
-            label: `${key}:${number}　${prompt.length > 40 ? prompt.slice(0, 40) + "…" : prompt}`,
-            value: `${key}:${number}`,
-        }));
-        if (items.length) groups.push({ label: key, items });
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+        return fail("JSONの一番外側は { } にしてください");
     }
-    return { groups, ignored: 0, error: groups.length ? "" : "JSONに項目がありません" };
+
+    const entries = [];
+    for (const [key, value] of Object.entries(data)) {
+        const entry = typeof value === "string" ? { "0": value } : value;
+        if (!entry || typeof entry !== "object" || Array.isArray(entry) || !Object.values(entry).every((v) => typeof v === "string")) {
+            return fail(`「${key}」の値は文字列か {番号または名前: 文字列} にしてください`);
+        }
+        const subKeys = Object.keys(entry);
+        const variants = subKeys.map((subKey) => ({
+            subKey,
+            // 番号/名前だけをすっきり表示（プロンプト本文は出さない）
+            label: subKey,
+            // 単一項目なら key のみ、複数なら key:subKey を渡す
+            value: subKeys.length > 1 ? `${key}:${subKey}` : key,
+        }));
+        if (variants.length) {
+            entries.push({ key, variants });
+        }
+    }
+    return { entries, error: entries.length ? "" : "JSONに項目がありません" };
 }
