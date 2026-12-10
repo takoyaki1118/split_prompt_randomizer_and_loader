@@ -442,6 +442,124 @@ class SplitPromptRandomizerAndLoader(io.ComfyNode):
         return io.NodeOutput(character_output, general_output, character_image)
 
 
+PromptDict = io.Custom("PROMPT_DICT")
+
+
+def _parse_prompt_dict(json_text: str) -> Dict[str, Dict[str, str]]:
+    """JSON文字列を {キーワード: {番号: プロンプト}} に揃える。"""
+    try:
+        data = json.loads(json_text)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"JSONの書式エラー: {e.lineno}行 {e.colno}文字目 ({e.msg})") from e
+    if not isinstance(data, dict):
+        raise ValueError("JSONの一番外側は { } にしてください。")
+
+    result: Dict[str, Dict[str, str]] = {}
+    for key, value in data.items():
+        entry = {"0": value} if isinstance(value, str) else value
+        if not isinstance(entry, dict) or not all(isinstance(v, str) for v in entry.values()):
+            raise ValueError(f"「{key}」の値は文字列か {{番号: 文字列}} にしてください。")
+        result[key] = entry
+    return result
+
+
+def _lookup_keyword(data: Dict[str, Dict[str, str]], keyword: str) -> Optional[str]:
+    """「ORG」または「ORG:1」を引く。番号省略時は 0。見つからなければ None。"""
+    names = {_normalize_name(k): v for k, v in data.items()}
+    entry = names.get(_normalize_name(keyword))
+    if entry is not None:
+        return entry.get("0", next(iter(entry.values()), None))
+    name, sep, number = keyword.rpartition(":")
+    if not sep:
+        return None
+    return names.get(_normalize_name(name), {}).get(number.strip())
+
+
+class PromptJsonDict(io.ComfyNode):
+    """テキストに直接書いたJSONを、ファイルを作らずに Prompt Select List へ渡す。"""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="PromptJsonDict",
+            display_name="Prompt JSON",
+            category="prompt/randomizer",
+            description="キーワードと長いプロンプトの対応表をJSONで記述する。",
+            inputs=[
+                io.String.Input(
+                    "json_text",
+                    multiline=True,
+                    default='{\n  "ORG": {\n    "0": "AAA",\n    "1": "BBB"\n  },\n  "KET": {\n    "0": "CCC"\n  }\n}',
+                    dynamic_prompts=False,  # JSONの { } が置換されるのを防ぐ
+                ),
+            ],
+            outputs=[PromptDict.Output("prompt_dict")],
+        )
+
+    @classmethod
+    def execute(cls, json_text: str):
+        return io.NodeOutput(_parse_prompt_dict(json_text))
+
+
+class PromptSelectList(io.ComfyNode):
+    """
+    テキスト内の {A|B|C} グループをセレクトメニュー化し、選んだ1件を出力する。
+    メニューの生成は web/select_list.js が行う。
+    """
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="PromptSelectList",
+            display_name="Prompt Select List",
+            category="prompt/randomizer",
+            description="{A|B|C} 形式のテキストをグループ分けされたセレクトにして1件を出力する。",
+            inputs=[
+                io.String.Input(
+                    "text",
+                    multiline=True,
+                    default="",
+                    dynamic_prompts=False,  # キュー実行時に {A|B} が置換されるのを防ぐ
+                    tooltip="{A|B|C} のグループ。直前のコメント行(# //)が見出しになる",
+                ),
+                io.String.Input(
+                    "selected",
+                    default="",
+                    dynamic_prompts=False,
+                    socketless=True,
+                    tooltip="セレクトで選んだ値",
+                ),
+                io.Int.Input(
+                    "seed",
+                    default=0,
+                    min=0,
+                    max=0xFFFFFFFFFFFFFFFF,
+                    tooltip="項目やJSONの値の中に {A|B} がある場合のみ使用",
+                ),
+                PromptDict.Input(
+                    "prompt_dict",
+                    optional=True,
+                    tooltip="Prompt JSON ノード。text が空ならJSONから一覧を作る",
+                ),
+            ],
+            outputs=[io.String.Output("output", tooltip="選択した1件")],
+        )
+
+    @classmethod
+    def execute(cls, text: str, selected: str, seed: int, prompt_dict=None):
+        if not selected.strip():
+            raise ValueError("「リストを更新」を押して項目を選択してください。")
+        rng = random.Random(seed)
+        result = _resolve_random(selected, rng).strip()
+        if prompt_dict is not None:
+            value = _lookup_keyword(prompt_dict, result)
+            if value is not None:
+                result = _resolve_random(value, rng).strip()
+            elif not text.strip():
+                raise ValueError(f"「{result}」がJSONにありません。「リストを更新」を押してください。")
+        return io.NodeOutput(result)
+
+
 # ---------------------------------------------------------------------------
 # Extension entry
 # ---------------------------------------------------------------------------
@@ -449,7 +567,7 @@ class SplitPromptRandomizerAndLoader(io.ComfyNode):
 class SplitPromptRandomizerExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
-        return [SplitPromptRandomizerAndLoader]
+        return [SplitPromptRandomizerAndLoader, PromptSelectList, PromptJsonDict]
 
 
 async def comfy_entrypoint() -> SplitPromptRandomizerExtension:
